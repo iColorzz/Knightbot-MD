@@ -50,12 +50,14 @@ async function debugCommand(sock, chatId, message) {
                 await sock.sendMessage(chatId, { text: 'No hay capturas raw todavía. Manda un sticker con sonido primero (o responde a un mensaje con .debug).' }, { quoted: message });
                 return;
             }
-            const last = raws[raws.length - 1];
+            // Juntar las últimas 10 capturas en un solo archivo
+            const ultimas = raws.slice(-10);
+            const junto = ultimas.map(f => ({ archivo: f, ...JSON.parse(fs.readFileSync(path.join(dbg, f), 'utf8')) }));
             await sock.sendMessage(chatId, {
-                document: fs.readFileSync(path.join(dbg, last)),
-                fileName: last,
+                document: Buffer.from(JSON.stringify(junto, null, 2)),
+                fileName: `raw-ultimas-${Date.now()}.json`,
                 mimetype: 'application/json',
-                caption: `Última captura (${raws.length} en total)`
+                caption: `Últimas ${ultimas.length} capturas (${raws.length} en total)`
             }, { quoted: message });
             return;
         }
