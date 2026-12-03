@@ -30,7 +30,7 @@ function infoVideo(file) {
             const m = txt.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
             const dur = m ? (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]) : 0;
             const audio = /Stream #.*Audio:/.test(txt);
-            if (!m) console.log('[astick] ffmpeg -i no dio duración:', txt.slice(0, 500));
+            if (!m) console.log('[astick] ffmpeg -i no dio duración:', err && err.code === 'ENOENT' ? 'NO HAY FFMPEG INSTALADO (apt install -y ffmpeg)' : txt.slice(0, 500));
             resolve({ dur, audio, txt });
         });
     });
