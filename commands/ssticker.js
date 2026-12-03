@@ -36,6 +36,23 @@ function infoVideo(file) {
     });
 }
 
+// Detecta el cierre de TikTok (pantalla negra con el logo al final del video).
+// Regresa el segundo donde empieza; si no hay, regresa la duración completa.
+function finSinTikTok(file, dur) {
+    return new Promise((resolve) => {
+        if (!dur || dur > 180) return resolve(dur);
+        execFile('ffmpeg', ['-hide_banner', '-i', file, '-an', '-vf', 'blackdetect=d=0.4:pix_th=0.12:pic_th=0.80', '-f', 'null', '-'],
+            { maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+                const tramos = [...String(stderr || '').matchAll(/black_start:([\d.]+)\s+black_end:([\d.]+)/g)]
+                    .map(m => [parseFloat(m[1]), parseFloat(m[2])]);
+                // tramo negro que llega hasta el final del video y no empieza al principio
+                const cierre = tramos.find(([ini, fin]) => fin >= dur - 0.6 && ini > 1);
+                if (cierre) console.log(`[astick] cierre de TikTok detectado en ${cierre[0]}s de ${dur}s, se recorta`);
+                resolve(cierre ? cierre[0] : dur);
+            });
+    });
+}
+
 async function ponerExif(webpBuffer) {
     const img = new webpmux.Image();
     await img.load(webpBuffer);
@@ -99,7 +116,7 @@ async function sstickerCommand(sock, chatId, message) {
             return;
         }
 
-        const dur = info.dur || MAX_VIDEO;
+        const dur = await finSinTikTok(fIn, info.dur || MAX_VIDEO);
 
         // Animación: intentar calidad normal y bajar si pesa mucho (límite ~1 MB)
         let webp = await hacerWebp(fIn, fWebp, Math.min(dur, MAX_VIDEO), 15, 70, 512);
