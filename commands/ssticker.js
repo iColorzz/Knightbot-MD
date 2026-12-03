@@ -22,18 +22,18 @@ function run(cmd, args) {
     });
 }
 
-async function duracion(file) {
-    try {
-        const out = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file]);
-        return parseFloat(out) || 0;
-    } catch { return 0; }
-}
-
-async function tieneAudio(file) {
-    try {
-        const out = await run('ffprobe', ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file]);
-        return out.trim().length > 0;
-    } catch { return false; }
+// Info del video usando solo ffmpeg (por si ffprobe no está instalado)
+function infoVideo(file) {
+    return new Promise((resolve) => {
+        execFile('ffmpeg', ['-hide_banner', '-i', file], (err, stdout, stderr) => {
+            const txt = String(stderr || '');
+            const m = txt.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+            const dur = m ? (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]) : 0;
+            const audio = /Stream #.*Audio:/.test(txt);
+            if (!m) console.log('[astick] ffmpeg -i no dio duración:', txt.slice(0, 500));
+            resolve({ dur, audio, txt });
+        });
+    });
 }
 
 async function ponerExif(webpBuffer) {
@@ -92,12 +92,14 @@ async function sstickerCommand(sock, chatId, message) {
         const buf = await downloadMediaMessage(target, 'buffer', {}, { logger: undefined, reuploadRequest: sock.updateMediaMessage });
         fs.writeFileSync(fIn, buf);
 
-        if (!(await tieneAudio(fIn))) {
-            await sock.sendMessage(chatId, { text: 'Ese video no tiene audio 🤐' }, { quoted: message });
+        const info = await infoVideo(fIn);
+        console.log(`[astick] video ${buf.length} bytes, dur=${info.dur}, audio=${info.audio}`);
+        if (!info.audio) {
+            await sock.sendMessage(chatId, { text: 'Ese video no tiene audio 🤐 (o no lo pude leer, revisa el log)' }, { quoted: message });
             return;
         }
 
-        const dur = await duracion(fIn) || MAX_VIDEO;
+        const dur = info.dur || MAX_VIDEO;
 
         // Animación: intentar calidad normal y bajar si pesa mucho (límite ~1 MB)
         let webp = await hacerWebp(fIn, fWebp, Math.min(dur, MAX_VIDEO), 15, 70, 512);
