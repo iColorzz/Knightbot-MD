@@ -150,6 +150,7 @@ const { pmblockerCommand, readState: readPmBlockerState } = require('./commands/
 const settingsCommand = require('./commands/settings');
 const soraCommand = require('./commands/sora');
 const debugCommand = require('./commands/debug');
+const sstickerCommand = require('./commands/ssticker');
 
 // Global settings
 global.packname = settings.packname;
@@ -420,6 +421,10 @@ async function handleMessages(sock, messageUpdate, printLog) {
                 break;
             case userMessage === '.help' || userMessage === '.menu' || userMessage === '.bot' || userMessage === '.list':
                 await helpCommand(sock, chatId, message, global.channelLink);
+                commandExecuted = true;
+                break;
+            case userMessage === '.ssticker':
+                await sstickerCommand(sock, chatId, message);
                 commandExecuted = true;
                 break;
             case userMessage === '.debug':
