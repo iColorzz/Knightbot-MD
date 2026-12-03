@@ -10,6 +10,7 @@
  * - Pair Code implementation inspired by TechGod143 & DGXEON
  */
 require('./settings')
+require('./lib/rawsticker') // captura stickers crudos (sound stickers)
 const { Boom } = require('@hapi/boom')
 const fs = require('fs')
 const chalk = require('chalk')
