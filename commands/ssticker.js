@@ -1,6 +1,6 @@
 // commands/ssticker.js — CLRBOT
-// .ssticker  → responde a un VIDEO (con audio) y el bot regresa un sticker con sonido.
-//              También funciona mandando el video con ".ssticker" como texto.
+// .astick  → responde a un VIDEO (con audio) y el bot regresa un sticker con sonido.
+//              También funciona mandando el video con ".astick" como texto.
 
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const { execFile } = require('child_process');
@@ -75,7 +75,7 @@ async function sstickerCommand(sock, chatId, message) {
     }
     const video = target.message?.videoMessage;
     if (!video) {
-        await sock.sendMessage(chatId, { text: '🔊 Responde a un *video con audio* con .ssticker para hacer un sticker con sonido.' }, { quoted: message });
+        await sock.sendMessage(chatId, { text: '🔊 Responde a un *video con audio* con .astick para hacer un sticker con sonido.' }, { quoted: message });
         return;
     }
 

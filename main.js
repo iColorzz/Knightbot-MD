@@ -423,7 +423,7 @@ async function handleMessages(sock, messageUpdate, printLog) {
                 await helpCommand(sock, chatId, message, global.channelLink);
                 commandExecuted = true;
                 break;
-            case userMessage === '.ssticker':
+            case userMessage === '.astick':
                 await sstickerCommand(sock, chatId, message);
                 commandExecuted = true;
                 break;
