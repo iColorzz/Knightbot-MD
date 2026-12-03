@@ -43,7 +43,20 @@ async function debugCommand(sock, chatId, message) {
         const quoted = ctx?.quotedMessage;
 
         if (!quoted) {
-            await sock.sendMessage(chatId, { text: 'Responde a un mensaje con .debug' }, { quoted: message });
+            // Sin mensaje citado: mandar el último raw-*.json que guardó lib/rawsticker.js
+            const dbg = path.join(__dirname, '..', 'data', 'debug');
+            const raws = fs.existsSync(dbg) ? fs.readdirSync(dbg).filter(f => f.startsWith('raw-') && f.endsWith('.json')).sort() : [];
+            if (!raws.length) {
+                await sock.sendMessage(chatId, { text: 'No hay capturas raw todavía. Manda un sticker con sonido primero (o responde a un mensaje con .debug).' }, { quoted: message });
+                return;
+            }
+            const last = raws[raws.length - 1];
+            await sock.sendMessage(chatId, {
+                document: fs.readFileSync(path.join(dbg, last)),
+                fileName: last,
+                mimetype: 'application/json',
+                caption: `Última captura (${raws.length} en total)`
+            }, { quoted: message });
             return;
         }
 
