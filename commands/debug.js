@@ -4,6 +4,23 @@
 
 const fs = require('fs');
 const path = require('path');
+const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+
+// Lista los chunks RIFF de un archivo webp (para ver si trae audio adentro)
+function riffChunks(buf) {
+    const out = [];
+    if (buf.length < 12 || buf.toString('ascii', 0, 4) !== 'RIFF') return ['(no es RIFF) cabecera: ' + buf.slice(0, 16).toString('hex')];
+    out.push(`RIFF ${buf.readUInt32LE(4)} ${buf.toString('ascii', 8, 12)}`);
+    let off = 12;
+    while (off + 8 <= buf.length && out.length < 200) {
+        const id = buf.toString('ascii', off, off + 4);
+        const size = buf.readUInt32LE(off + 4);
+        out.push(`${id} ${size} @${off}`);
+        off += 8 + size + (size % 2);
+    }
+    if (off < buf.length) out.push(`+${buf.length - off} bytes extra después de los chunks @${off}`);
+    return out;
+}
 
 function replacer(key, value) {
     // Buffers / Uint8Array -> base64 recortado para que el JSON sea legible
@@ -47,6 +64,43 @@ async function debugCommand(sock, chatId, message) {
 
         console.log(`[debug] guardado en ${file}`);
         console.log(`[debug] tipos: ${dump.tiposDelCitado.join(', ')}`);
+
+        // Si es sticker, descargar el archivo real y revisar qué trae adentro
+        const stk = quoted.stickerMessage;
+        if (stk) {
+            try {
+                const stream = await downloadContentFromMessage(stk, 'sticker');
+                const chunks = [];
+                for await (const c of stream) chunks.push(c);
+                const media = Buffer.concat(chunks);
+                const mediaFile = file.replace('.json', '.webp');
+                fs.writeFileSync(mediaFile, media);
+                const lista = riffChunks(media);
+                // Resumen: cuenta chunks repetidos (ANMF) para que no sea eterno
+                const conteo = {};
+                for (const l of lista.slice(1)) { const id = l.split(' ')[0]; conteo[id] = (conteo[id] || 0) + 1; }
+                const raros = lista.filter(l => !/^(RIFF|VP8X|ANIM|ANMF|ICCP|EXIF|XMP |VP8 |VP8L|ALPH) /.test(l));
+                const reporte = [
+                    `Tamaño: ${media.length} bytes`,
+                    `Chunks: ${JSON.stringify(conteo)}`,
+                    lista[0],
+                    ...lista.slice(1, 4),
+                    raros.length ? 'NO estándar:\n' + raros.join('\n') : 'Sin chunks raros',
+                    `Últimos 64 bytes: ${media.slice(-64).toString('hex')}`
+                ].join('\n');
+                fs.writeFileSync(mediaFile + '.txt', lista.join('\n'));
+                console.log('[debug] sticker:\n' + reporte);
+                await sock.sendMessage(chatId, {
+                    document: media,
+                    fileName: path.basename(mediaFile),
+                    mimetype: 'application/octet-stream',
+                    caption: reporte.slice(0, 3000)
+                }, { quoted: message });
+            } catch (e) {
+                console.error('[debug] no se pudo bajar el sticker:', e);
+                await sock.sendMessage(chatId, { text: 'No pude bajar el sticker: ' + e.message }, { quoted: message });
+            }
+        }
 
         await sock.sendMessage(chatId, {
             document: Buffer.from(json),
