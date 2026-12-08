@@ -32,17 +32,27 @@ const hashOf = (cid, keys) => crypto.createHash('sha1').update(cid + '|' + keys.
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
 const rnd    = (a, b) => Math.floor(a + Math.random() * (b - a));
 
-let sock, ready = false, running = false, polling = false, task = null, ownerJid = null;
+let sock, ready = false, running = false, polling = false, task = null, retryTask = null, ownerJid = null, reconnecting = false;
 
-// En México hay cuentas registradas como 52+10 dígitos y otras como 521+10: se pregunta a WhatsApp cuál existe
+// Espera a que WhatsApp esté conectado (hasta ms). Devuelve si quedó conectado.
+async function waitReady(ms) {
+  const end = Date.now() + ms;
+  while (!ready && Date.now() < end) await sleep(5000);
+  return ready;
+}
+
+// En México hay cuentas registradas como 52+10 dígitos y otras como 521+10: se pregunta a WhatsApp cuál existe.
+// Devuelve null solo si WhatsApp contestó que no existe; si no se pudo preguntar (sin conexión), lanza error.
 async function resolveJid(phone) {
   phone = norm10(phone);
   const cands = [phone];
   if (/^52\d{10}$/.test(phone)) cands.push('521' + phone.slice(2));
   if (/^521\d{10}$/.test(phone)) cands.push('52' + phone.slice(3));
+  let err = null;
   for (const c of cands) {
-    try { const r = await sock.onWhatsApp(c + '@s.whatsapp.net'); if (r && r[0] && r[0].exists) return r[0].jid; } catch (e) {}
+    try { const r = await sock.onWhatsApp(c + '@s.whatsapp.net'); if (r && r[0] && r[0].exists) return r[0].jid; } catch (e) { err = e; }
   }
+  if (err) throw new Error('no se pudo consultar WhatsApp (' + err.message + ')');
   return null;
 }
 const say = (jid, text) => sock.sendMessage(jid, { text }).catch(e => console.log('[avisos] no se pudo responder:', e.message));
@@ -56,12 +66,13 @@ async function getOutbox() {
 
 // Manda los avisos pendientes. Devuelve un resumen.
 async function runJob(manual, filtro) {
-  if (!ready) return { error: 'aún no conectado' };
   if (!manual && state.paused) { console.log('[avisos] en pausa, no se envía'); return { paused: true }; }
   if (running) return { error: 'ya hay un envío en curso' };
   running = true;
-  const res = { n: 0, ya: 0, sinWa: [], fallos: [], total: 0 };
+  const res = { n: 0, ya: 0, sinWa: [], sinTel: [], fallos: [], total: 0 };
   try {
+    // Si justo a la hora del envío se está reconectando, espera en vez de saltarse el día
+    if (!(await waitReady(manual ? 60e3 : 20 * 60e3))) { res.error = 'WhatsApp sin conexión'; return res; }
     let items = await getOutbox();
     if (filtro) items = items.filter(it => fold(it.name).includes(fold(filtro)));
     res.total = items.length;
@@ -70,13 +81,21 @@ async function runJob(manual, filtro) {
     for (const it of items) {
       const h = hashOf(it.cid, it.keys || []);
       if (sent[h]) { res.ya++; continue; }
-      const jid = await resolveJid(it.phone);
-      if (!jid) { res.sinWa.push(it.name); console.log(`[avisos] ${it.name} (${it.phone}) no tiene WhatsApp`); continue; }
-      try {
-        await sock.sendMessage(jid, { text: it.text });
-        sent[h] = Date.now(); saveSent(); res.n++;
-        console.log(`[avisos] ✓ ${it.name} (${it.phone})`);
-      } catch (e) { res.fallos.push(it.name); console.log(`[avisos] ✗ ${it.name}:`, e.message); }
+      if (!it.phone) { res.sinTel.push(it.name); console.log(`[avisos] ${it.name} no tiene teléfono en el gestor`); continue; }
+      // Hasta 3 intentos: si se cae la conexión a medio envío, espera a que vuelva y reintenta
+      let ok = false, fallo = null;
+      for (let i = 0; i < 3 && !ok; i++) {
+        if (i) await sleep(15000);
+        if (!(await waitReady(5 * 60e3))) { fallo = 'sin conexión'; break; }
+        try {
+          const jid = await resolveJid(it.phone);
+          if (!jid) { fallo = null; res.sinWa.push(it.name); console.log(`[avisos] ${it.name} (${it.phone}) no tiene WhatsApp`); break; }
+          await sock.sendMessage(jid, { text: it.text });
+          ok = true;
+        } catch (e) { fallo = e.message; console.log(`[avisos] intento ${i + 1} falló con ${it.name}:`, e.message); }
+      }
+      if (ok) { sent[h] = Date.now(); saveSent(); res.n++; console.log(`[avisos] ✓ ${it.name} (${it.phone})`); }
+      else if (fallo) { res.fallos.push(it.name); console.log(`[avisos] ✗ ${it.name}:`, fallo); }
       await sleep(rnd(MIN_DELAY, MAX_DELAY) * 1000);   // pausa anti-baneo
     }
     const cut = Date.now() - 60 * 864e5;               // olvida avisos de hace >60 días
@@ -98,16 +117,17 @@ async function pollQueue() {
     if (!d.ok) { if (r.status !== 400) console.log('[fila] gestor respondió:', d.error || r.status); return; }
     const done = [];
     for (const it of d.items || []) {
+      if (!ready) break;                                             // se cayó la conexión: lo demás en la siguiente vuelta
       let jid = null;
-      if (it.dest === 'owner') {
-        if (!OWNER) { done.push(it.id); continue; }                  // sin dueño configurado: se descarta
-        jid = ownerJid || (ownerJid = await resolveJid(OWNER));
-        if (!jid) continue;                                          // se reintenta en la siguiente vuelta
-      } else {
-        jid = await resolveJid(it.dest);
-        if (!jid) { console.log('[fila] sin WhatsApp:', it.dest); done.push(it.id); continue; }
-      }
       try {
+        if (it.dest === 'owner') {
+          if (!OWNER) { done.push(it.id); continue; }                // sin dueño configurado: se descarta
+          jid = ownerJid || (ownerJid = await resolveJid(OWNER));
+          if (!jid) continue;                                        // se reintenta en la siguiente vuelta
+        } else {
+          jid = await resolveJid(it.dest);
+          if (!jid) { console.log('[fila] sin WhatsApp:', it.dest); done.push(it.id); continue; }
+        }
         await sock.sendMessage(jid, { text: it.text });
         done.push(it.id);
         console.log(`[fila] ✓ ${it.dest === 'owner' ? 'aviso para ti' : 'mensaje a ' + it.dest}`);
@@ -121,13 +141,27 @@ async function pollQueue() {
 
 const resumen = r => r.error ? `⚠️ No se pudo: ${r.error}`
   : r.paused ? '⏸️ Está en pausa.'
-  : `✅ Envío terminado\n• Enviados: ${r.n}\n• Ya avisados antes: ${r.ya}${r.sinWa.length ? `\n• Sin WhatsApp: ${r.sinWa.join(', ')}` : ''}${r.fallos.length ? `\n• Fallaron: ${r.fallos.join(', ')}` : ''}`;
+  : `✅ Envío terminado\n• Enviados: ${r.n}\n• Ya avisados antes: ${r.ya}${r.sinWa.length ? `\n• Sin WhatsApp: ${r.sinWa.join(', ')}` : ''}${r.sinTel && r.sinTel.length ? `\n• Sin teléfono en el gestor: ${r.sinTel.join(', ')}` : ''}${r.fallos.length ? `\n• Fallaron (se reintenta en 30 min): ${r.fallos.join(', ')}` : ''}`;
+
+// Minutos del día (hora de México)
+const mxMinutes = () => { const [h, m] = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Mexico_City', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date()).split(':'); return +h * 60 + +m; };
+const cronMinutes = c => { const p = c.split(' '); return /^\d+$/.test(p[0]) && /^\d+$/.test(p[1]) ? +p[1] * 60 + +p[0] : null; };
 
 function schedule() {
   if (task) task.stop();
+  if (retryTask) retryTask.stop();
   task = cron.schedule(currentCron(), async () => {
     const r = await runJob(false);
-    if (ownerJid && !r.paused && (r.n || r.error || (r.fallos && r.fallos.length))) say(ownerJid, '📬 Avisos automáticos de hoy\n' + resumen(r).replace(/^✅ Envío terminado\n/, ''));
+    if (ownerJid && ready && !r.paused && (r.n || r.error || (r.fallos && r.fallos.length) || (r.sinTel && r.sinTel.length))) say(ownerJid, '📬 Avisos automáticos de hoy\n' + resumen(r).replace(/^✅ Envío terminado\n/, ''));
+  }, { timezone: 'America/Mexico_City' });
+  // Repaso cada 30 min después de la hora del envío y hasta las 21:00: manda solo lo que faltó
+  // (los ya avisados se saltan solos, así que no se repite nada)
+  retryTask = cron.schedule('*/30 * * * *', async () => {
+    const start = cronMinutes(currentCron()), now = mxMinutes();
+    if (start == null || now < start + 25 || now > 21 * 60 || running) return;
+    const r = await runJob(false);
+    if (r.n) console.log(`[avisos] repaso: ${r.n} que faltaban`);
+    if (ownerJid && ready && r.n) say(ownerJid, '📬 Avisos que faltaban (repaso)\n' + resumen(r).replace(/^✅ Envío terminado\n/, ''));
   }, { timezone: 'America/Mexico_City' });
 }
 
@@ -177,9 +211,9 @@ async function onCommand(from, text) {
       try {
         const items = await getOutbox();
         if (!items.length) return say(from, '✅ Nadie tiene cuentas por vencer ahorita.');
-        const L = items.map(it => `${sent[hashOf(it.cid, it.keys || [])] ? '✅' : '⏳'} ${it.name} — ${(it.keys || []).length} cuenta(s)`);
-        const pend = L.filter(x => x.startsWith('⏳')).length;
-        return say(from, `📋 *Por vencer* (${items.length})\n\n${L.join('\n')}\n\n⏳ pendiente (${pend}) · ✅ ya avisado\nUsa .enviar para mandar los pendientes.`);
+        const L = items.map(it => `${sent[hashOf(it.cid, it.keys || [])] ? '✅' : !it.phone ? '📵' : '⏳'} ${it.name} — ${(it.keys || []).length} cuenta(s)`);
+        const pend = L.filter(x => x.startsWith('⏳')).length, sinTel = L.filter(x => x.startsWith('📵')).length;
+        return say(from, `📋 *Por vencer* (${items.length})\n\n${L.join('\n')}\n\n⏳ pendiente (${pend}) · ✅ ya avisado${sinTel ? ` · 📵 sin teléfono en el gestor (${sinTel})` : ''}\nUsa .enviar para mandar los pendientes.`);
       } catch (e) { return say(from, '⚠️ No pude consultar el gestor: ' + e.message); }
     }
     case '.enviar': {
@@ -260,13 +294,18 @@ async function start() {
     if (connection === 'open') {
       ready = true; console.log('[avisos] ✅ conectado a WhatsApp');
       if (TEST) return sendTest().catch(e => { console.log('[prueba] error:', e.message); process.exit(1); });
-      if (!ownerJid && OWNER) ownerJid = await resolveJid(OWNER);
+      if (!ownerJid && OWNER) { try { ownerJid = await resolveJid(OWNER); } catch (e) {} }
     }
     if (connection === 'close') {
       ready = false;
-      const code = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output && lastDisconnect.error.output.statusCode;
-      if (code !== DisconnectReason.loggedOut) { console.log('[avisos] reconectando...'); setTimeout(start, 3000); }
-      else console.log('[avisos] sesión cerrada: borra la carpeta "auth" y vuelve a vincular');
+      const err = lastDisconnect && lastDisconnect.error;
+      const code = err && err.output && err.output.statusCode;
+      if (code === DisconnectReason.loggedOut) { console.log('[avisos] sesión cerrada: borra la carpeta "auth" y vuelve a vincular'); return; }
+      if (reconnecting) return;
+      reconnecting = true;
+      console.log(`[avisos] reconectando... (motivo: ${code || '?'} ${err && err.message ? err.message : ''})`);
+      try { sock.ev.removeAllListeners(); } catch (e) {}           // suelta el socket viejo para no acumular memoria
+      setTimeout(() => { reconnecting = false; start().catch(e => { console.log('[avisos] error al reconectar:', e.message); setTimeout(start, 15000); }); }, 3000);
     }
   });
 }
